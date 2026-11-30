@@ -10,7 +10,7 @@ chat to read now; a periodic pass reads the recent chats anyway, so a message th
 still answered, and nothing is answered twice. Runs are serial (one Telegram session,
 predictable cost).
 
-Part of Telegram-MCP-preset: https://github.com/Plasmoid77/Telegram-MCP-preset
+Part of Telegram-MCP-preset: https://github.com/Plasmoid77/telegram-mcp-preset
 """
 import collections
 import json

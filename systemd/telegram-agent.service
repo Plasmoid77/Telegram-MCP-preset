@@ -1,6 +1,6 @@
 [Unit]
 Description=Telegram auto-responder: settled incoming messages -> one headless agent run each
-Documentation=https://github.com/Plasmoid77/Telegram-MCP-preset
+Documentation=https://github.com/Plasmoid77/telegram-mcp-preset
 Requires=telegram-mcp.service
 After=telegram-mcp.service
 

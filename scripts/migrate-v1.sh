@@ -2,7 +2,7 @@
 # Move a v1 install (files copied into ~/.local/share/telegram-agent) to the v2 layout.
 #
 # Usage: clone the new version next to the old one and run this script from that clone:
-#   git clone -b <tag> https://github.com/Plasmoid77/Telegram-MCP-preset ~/.local/share/telegram-agent.new
+#   git clone -b <tag> https://github.com/Plasmoid77/telegram-mcp-preset ~/.local/share/telegram-agent.new
 #   ~/.local/share/telegram-agent.new/scripts/migrate-v1.sh
 #
 # Steps (the bot is offline only between 4 and 8, about a minute):

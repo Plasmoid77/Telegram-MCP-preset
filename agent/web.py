@@ -109,7 +109,7 @@ MAX_PIXELS = 40_000_000                # an image larger than this is not passed
 IMAGE_TYPES = ("image/jpeg", "image/png", "image/gif", "image/webp")
 TEXT_TYPES = ("text/plain", "text/markdown", "text/csv", "application/json", "application/xml", "text/xml")
 HTML_TYPES = ("text/html", "application/xhtml+xml")
-USER_AGENT = "Mozilla/5.0 (compatible; Telegram-MCP-preset/2; +https://github.com/Plasmoid77/Telegram-MCP-preset)"
+USER_AGENT = "Mozilla/5.0 (compatible; Telegram-MCP-preset/2; +https://github.com/Plasmoid77/telegram-mcp-preset)"
 # Text around links: links_in() splits on these and trims the punctuation that ends a sentence.
 SEPARATORS = re.compile(r"[\s\"'<>«»\[\]{}|\\^`]+")
 HOSTNAME = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})")

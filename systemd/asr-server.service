@@ -1,6 +1,6 @@
 [Unit]
 Description=Local speech-to-text (onnx-asr, OpenAI-compatible, 127.0.0.1:5093) for telegram-mcp voice messages
-Documentation=https://github.com/Plasmoid77/Telegram-MCP-preset/blob/main/docs/OPERATIONS.md
+Documentation=https://github.com/Plasmoid77/telegram-mcp-preset/blob/main/docs/OPERATIONS.md
 
 [Service]
 Type=simple
