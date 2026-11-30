@@ -32,7 +32,7 @@
 и проверьте, что `uv --version` работает из вашего терминала.
 
 ```bash
-git clone https://github.com/Plasmoid77/Telegram-MCP-preset ~/.local/share/telegram-agent
+git clone https://github.com/Plasmoid77/telegram-mcp-preset ~/.local/share/telegram-agent
 cd ~/.local/share/telegram-agent
 ./install.sh
 ```
@@ -253,7 +253,7 @@ sudo loginctl enable-linger "$USER"
 около минуты; ничего не удаляется.
 
 ```bash
-git clone -b <тег> https://github.com/Plasmoid77/Telegram-MCP-preset ~/.local/share/telegram-agent.new
+git clone -b <тег> https://github.com/Plasmoid77/telegram-mcp-preset ~/.local/share/telegram-agent.new
 ~/.local/share/telegram-agent.new/scripts/migrate-v1.sh
 ```
 

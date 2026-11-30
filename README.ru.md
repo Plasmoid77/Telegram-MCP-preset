@@ -65,7 +65,7 @@ Linux с пользовательскими службами systemd, Python 3.1
 Telegram-аккаунт с данными API; один поддерживаемый CLI-агент с выполненным входом.
 
 ```bash
-git clone https://github.com/Plasmoid77/Telegram-MCP-preset ~/.local/share/telegram-agent
+git clone https://github.com/Plasmoid77/telegram-mcp-preset ~/.local/share/telegram-agent
 ~/.local/share/telegram-agent/install.sh
 ```
 

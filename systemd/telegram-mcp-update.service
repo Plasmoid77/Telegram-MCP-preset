@@ -1,6 +1,6 @@
 [Unit]
 Description=Check for a new telegram-mcp release (report only: journal + Telegram message, installs nothing)
-Documentation=https://github.com/Plasmoid77/Telegram-MCP-preset
+Documentation=https://github.com/Plasmoid77/telegram-mcp-preset
 After=network-online.target telegram-mcp.service
 Wants=network-online.target
 

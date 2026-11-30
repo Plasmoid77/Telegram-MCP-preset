@@ -1,6 +1,6 @@
 [Unit]
 Description=Weekly check for a new telegram-mcp release
-Documentation=https://github.com/Plasmoid77/Telegram-MCP-preset
+Documentation=https://github.com/Plasmoid77/telegram-mcp-preset
 
 [Timer]
 OnCalendar=weekly

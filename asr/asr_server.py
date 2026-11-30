@@ -10,7 +10,7 @@ telegram-mcp's `openai` transcription engine posts the voice note here (multipar
 model, response_format, language) and reads {"text": ...}. The model is loaded on the first
 request and unloaded after ASR_IDLE_UNLOAD seconds without requests.
 
-Part of Telegram-MCP-preset: https://github.com/Plasmoid77/Telegram-MCP-preset
+Part of Telegram-MCP-preset: https://github.com/Plasmoid77/telegram-mcp-preset
 """
 import gc, json, os, subprocess, sys, tempfile, threading, time
 from email.parser import BytesParser

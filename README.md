@@ -62,7 +62,7 @@ Linux with systemd user services, Python 3.10+, `git`, `uv`, `ffmpeg`; a separat
 account with API credentials; one supported agent CLI logged in.
 
 ```bash
-git clone https://github.com/Plasmoid77/Telegram-MCP-preset ~/.local/share/telegram-agent
+git clone https://github.com/Plasmoid77/telegram-mcp-preset ~/.local/share/telegram-agent
 ~/.local/share/telegram-agent/install.sh
 ```
 

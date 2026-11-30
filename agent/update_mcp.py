@@ -13,7 +13,7 @@ telegram-mcp-update.timer; `apply` is run by hand.
 `uv sync`, restarts telegram-mcp, calls the tools the dispatcher depends on, starts
 telegram-agent. Any failure: back to the previous version.
 
-Part of Telegram-MCP-preset: https://github.com/Plasmoid77/Telegram-MCP-preset
+Part of Telegram-MCP-preset: https://github.com/Plasmoid77/telegram-mcp-preset
 """
 import fcntl, json, re, shutil, subprocess, sys, time, urllib.parse
 from pathlib import Path
