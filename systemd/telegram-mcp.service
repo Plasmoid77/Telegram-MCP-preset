@@ -24,7 +24,7 @@ Environment=TELEGRAM_TOOL_TIMEOUT_SECONDS=180
 Environment=TELEGRAM_TRANSCRIBE=auto
 Environment=TELEGRAM_TRANSCRIBE_ENGINE=openai
 Environment=TELEGRAM_TRANSCRIBE_OPENAI_URL=http://127.0.0.1:5093/v1
-Environment=TELEGRAM_TRANSCRIBE_OPENAI_MODEL=gigaam-v3-e2e-rnnt
+Environment=TELEGRAM_TRANSCRIBE_OPENAI_MODEL=gigaam-v4-e2e-rnnt
 Environment=TELEGRAM_TRANSCRIBE_LANGUAGE=ru
 ExecStart=%h/.local/share/telegram-mcp/.venv/bin/python main.py
 Restart=on-failure

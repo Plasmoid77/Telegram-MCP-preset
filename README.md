@@ -23,7 +23,7 @@ configuration, local speech recognition, systemd units and the guides.
   a guest's DM or a group, even when the owner asks there — works only with its own chat and can
   notify the owner. The limit is enforced in code, not only in the prompt.
 - **Rich media and the web.** Voice messages and video notes are transcribed locally (onnx-asr,
-  GigaAM-v3 by default); photos and documents can be inspected, and videos watched: frames at
+  GigaAM-v4 by default); photos and documents can be inspected, and videos watched: frames at
   scene changes plus a timestamped transcript on one timeline (`view_video`); public web search
   (DuckDuckGo, no key) works in every reply run, and runs the owner started can open web links
   (pages and images; public addresses only, only links already seen in the conversation).
@@ -58,7 +58,7 @@ Design and security model: [docs/DESIGN.md](docs/DESIGN.md) (Russian).
 
 ## Quick start
 
-Linux with systemd user services, Python 3.10+, `git`, `uv`, `ffmpeg`; a separate Telegram
+Linux with systemd user services, Python 3.11+, `git`, `uv`, `ffmpeg`; a separate Telegram
 account with API credentials; one supported agent CLI logged in.
 
 ```bash

@@ -28,8 +28,8 @@ need() { command -v "$1" >/dev/null 2>&1 || die "$1 not found: $2"; }
 
 need git "https://git-scm.com/"
 need uv "https://docs.astral.sh/uv/getting-started/installation/"
-need python3 "Python 3.10+ is required"
-python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' || die "Python 3.10+ is required"
+need python3 "Python 3.11+ is required"
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' || die "Python 3.11+ is required"
 for p in "$SRC" "$CONFIG_DIR" "$STATE_DIR"; do
     [[ $p != *[[:space:]]* ]] || die "paths with spaces are not supported by the units: $p"
 done

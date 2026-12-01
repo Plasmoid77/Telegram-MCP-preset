@@ -1,10 +1,10 @@
 """Local speech-to-text for telegram-mcp: a thin OpenAI-compatible /v1/audio/transcriptions
 endpoint over onnx-asr (https://github.com/istupakov/onnx-asr, MIT).
 
-Any onnx-asr model works (ASR_MODEL): GigaAM v2/v3 (default gigaam-v3-e2e-rnnt, Russian with
-punctuation), Parakeet, Canary, Whisper, Vosk, T-one, or a Hugging Face repo in onnx-asr format.
-Audio of any format and length: ffmpeg decodes it to 16 kHz mono, onnx-asr's Silero VAD cuts
-long recordings at pauses (models take ~20-30 s per pass).
+Any onnx-asr model works (ASR_MODEL): GigaAM v2/v3/v4 (default gigaam-v4-e2e-rnnt, Russian and
+English with punctuation), Parakeet, Canary, Whisper, Vosk, T-one, or a Hugging Face repo in
+onnx-asr format. Audio of any format and length: ffmpeg decodes it to 16 kHz mono, onnx-asr's
+Silero VAD cuts long recordings at pauses into chunks of up to 20 s (models take ~20-30 s per pass).
 
 telegram-mcp's `openai` transcription engine posts the voice note here (multipart: file,
 model, response_format, language) and reads {"text": ...}. The model is loaded on the first
@@ -19,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HOST = os.environ.get("ASR_HOST", "127.0.0.1")
 PORT = int(os.environ.get("ASR_PORT", "5093"))
-MODEL = os.environ.get("ASR_MODEL", "gigaam-v3-e2e-rnnt")
+MODEL = os.environ.get("ASR_MODEL", "gigaam-v4-e2e-rnnt")
 QUANT = os.environ.get("ASR_QUANTIZATION", "") or None   # "" = full precision, or "int8"
 THREADS = int(os.environ.get("ASR_THREADS", "4"))
 IDLE_UNLOAD = int(os.environ.get("ASR_IDLE_UNLOAD", "600"))
@@ -33,6 +33,12 @@ QUEUE = 6                # requests read and waiting at once (telegram-mcp prefe
 FFMPEG_INPUT = ["-protocol_whitelist", "file",
                 "-format_whitelist", "ogg,matroska,webm,mov,mp4,m4a,3gp,mp3,wav,flac,aac"]
 SHORT_S = 20.0           # up to this length the model takes the audio in one pass
+# Longer audio: VAD speech pieces are merged across pauses into chunks of up to CHUNK_S (cut at a
+# pause), so the model sees whole sentences; onnx-asr's default cuts at every 0.1 s pause, and each
+# piece then came back as its own capitalised "sentence". Timestamps (view_video's timeline) use
+# shorter chunks so phrases stay close to the frames they belong to.
+CHUNK_S, TIMELINE_CHUNK_S = 20, 10
+MERGE_PAUSE_MS = 3000    # a longer silence always ends a chunk
 SR = 16000
 
 _lock = threading.Lock()  # one decode + recognition at a time (CPU and RAM bound)
@@ -52,7 +58,7 @@ def _models():
         so.inter_op_num_threads = 1
         t0 = time.time()
         asr = onnx_asr.load_model(MODEL, quantization=QUANT, sess_options=so)
-        vad = asr.with_vad(onnx_asr.load_vad("silero", sess_options=so))
+        vad = onnx_asr.load_vad("silero", sess_options=so)
         _state["asr"], _state["vad"] = asr, vad  # publish only when both loaded
         log(f"loaded {MODEL} ({QUANT or 'full precision'}) in {time.time() - t0:.1f}s")
     _state["last"] = time.monotonic()
@@ -102,8 +108,10 @@ def transcribe(data, language=None, timestamps=False):
             text = asr.recognize(wav, sample_rate=SR, **kw).strip()
             segments = [(0.0, dur, text)] if text else []
         else:  # VAD cuts at pauses: each piece keeps its place in the recording
+            chunked = asr.with_vad(vad, max_speech_duration_s=TIMELINE_CHUNK_S if timestamps else CHUNK_S,
+                                   min_silence_duration_ms=MERGE_PAUSE_MS)
             segments = [(s.start, s.end, s.text.strip())
-                        for s in vad.recognize(wav, sample_rate=SR, **kw) if s.text.strip()]
+                        for s in chunked.recognize(wav, sample_rate=SR, **kw) if s.text.strip()]
             text = " ".join(t for _, _, t in segments)
         _state["last"] = time.monotonic()
     return text, dur, segments
