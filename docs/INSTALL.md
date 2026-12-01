@@ -14,8 +14,8 @@
 | Отдельный Telegram-аккаунт | им будет управлять ИИ. Основной аккаунт не используйте |
 | Ваш основной аккаунт | владелец: с него вы даёте боту поручения |
 | `api_id` / `api_hash` | приложение на [my.telegram.org](https://my.telegram.org/apps): Platform — Desktop, short name без дефиса. Можно создать на любом своём аккаунте |
-| Linux с systemd, Python ≥ 3.10, `git`, [`uv`](https://docs.astral.sh/uv/getting-started/installation/), `ffmpeg` | сервер, диспетчер, расшифровка голосовых |
-| ~1.5 ГБ на диске сверх telegram-mcp | `asr-server`: окружение 160 МБ + модель GigaAM-v3 885 МБ (скачивается при первом голосовом; `int8` — 225 МБ) |
+| Linux с systemd, Python ≥ 3.11, `git`, [`uv`](https://docs.astral.sh/uv/getting-started/installation/), `ffmpeg` | сервер, диспетчер, расшифровка голосовых |
+| ~1.5 ГБ на диске и ~2 ГБ памяти сверх telegram-mcp | `asr-server`: окружение ~170 МБ + модель GigaAM-v4 950 МБ (скачивается при первом голосовом; `int8` — 250 МБ); в памяти ~2 ГБ, пока модель загружена |
 | Claude Code, Codex или OpenCode с рабочей авторизацией | агент, который отвечает. См. [DESIGN.md](DESIGN.md#агенты-harness) |
 | Телефон с Telegram аккаунта-бота | войти по QR-коду |
 

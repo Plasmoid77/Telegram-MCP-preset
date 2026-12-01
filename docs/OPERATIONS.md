@@ -334,16 +334,21 @@ telegram-mcp (TELEGRAM_TRANSCRIBE_ENGINE=openai) ──HTTP──► asr-server 
   [onnx-asr](https://github.com/istupakov/onnx-asr) с OpenAI-совместимым
   `/v1/audio/transcriptions`:
   - ffmpeg декодирует любой формат;
-  - записи длиннее 20 с режутся по паузам (Silero VAD), куски распознаются по очереди;
-  - модель загружается при первом голосовом (~17 с) и выгружается после 10 минут простоя.
-- **Модель по умолчанию:** GigaAM-v3 E2E RNN-T в полной точности (885 МБ). Русский, с
-  пунктуацией и цифрами. На i7-8650U 74 с речи распознаются за ~8 с.
-- **Почему эта модель.** Это лучшая модель GigaAM-v3 с пунктуацией (таблица авторов,
-  [evaluation.md](https://github.com/salute-developers/GigaAM/blob/main/evaluation.md)):
-  - средний WER по 10 русским наборам — 11.2 против 21.0 у Whisper large-v3;
-  - F1 по запятым — 84.5, на уровне GigaChat Max Audio.
+  - записи длиннее 20 с режутся по паузам (Silero VAD) на куски до 20 с, чтобы модель видела
+    целые фразы, а не обрывки между короткими паузами (для таймлайна видео — до 10 с);
+  - модель загружается при первом голосовом (~5 с) и выгружается после 10 минут простоя;
+  - onnx-asr закреплён на коммите с поддержкой GigaAM-v4: в выпусках на PyPI её пока нет.
+- **Модель по умолчанию:** GigaAM-v4 E2E RNN-T в полной точности (950 МБ, в памяти ~2 ГБ).
+  Русский и английский, с пунктуацией и цифрами. На Ryzen 5 1600X рядом с майнером 57 с речи
+  распознаются за ~10 с.
+- **Почему эта модель.** Таблица авторов
+  ([evaluation.md](https://github.com/salute-developers/GigaAM/blob/main/evaluation.md)):
+  - средний WER по 9 русским наборам — 5.99 против 9.51 у GigaAM-v3 и 16.0 у Whisper large-v3;
+  - IT-термины — 5.07 против 15.27 у v3, лучший результат в таблице;
+  - английский — 7.28, на уровне Whisper large-v3 (7.70).
 
-  Без пунктуации точнее по словам `gigaam-v3-rnnt` (WER 8.3), но текст выходит сплошной строкой.
+  GigaAM Multilingual-v2 в среднем по-русски чуть точнее (5.57), но втрое больше (774M
+  параметров, 3 ГБ) и хуже на IT-терминах (6.49) — она нужна, только если важны другие языки.
 - **Режим `TELEGRAM_TRANSCRIBE=auto`.** `get_history` и другие списки сами подставляют
   расшифровки, до 5 голосовых за вызов. В остальных случаях бот вызывает `transcribe_voice` сам
   (правило в `base.md`). Гостям инструмент тоже доступен, брокер держит его в текущем чате.
@@ -359,8 +364,10 @@ systemctl --user daemon-reload && systemctl --user restart asr-server
 
 | `ASR_MODEL` | Что это |
 |---|---|
-| `gigaam-v3-e2e-rnnt` (по умолчанию), `gigaam-v3-e2e-ctc` | GigaAM-v3 с пунктуацией, русский |
-| `gigaam-v3-rnnt`, `gigaam-v3-ctc` | GigaAM-v3 без пунктуации |
+| `gigaam-v4-e2e-rnnt` (по умолчанию), `gigaam-v4-e2e-ctc` | GigaAM-v4 с пунктуацией, русский и английский |
+| `gigaam-v4-rnnt`, `gigaam-v4-ctc` | GigaAM-v4 без пунктуации |
+| `gigaam-v3-e2e-rnnt`, `gigaam-v3-rnnt` и т. п. | прежняя GigaAM-v3 |
+| `gigaam-multilingual-v2-e2e-rnnt`, `gigaam-multilingual-v2-rnnt` | GigaAM Multilingual-v2, 21 язык (3 ГБ) |
 | `gigaam-multilingual-ctc`, `gigaam-multilingual-large-ctc` | GigaAM Multilingual, 70+ языков |
 | `nemo-parakeet-tdt-0.6b-v3`, `nemo-canary-1b-v2` | NVIDIA, многоязычные (включая русский) |
 | `nemo-fastconformer-ru-rnnt`, `t-tech/t-one`, `alphacep/vosk-model-ru` | другие русские модели |
@@ -371,8 +378,9 @@ systemctl --user daemon-reload && systemctl --user restart asr-server
 
 Другие переменные `asr-server`:
 
-- `ASR_QUANTIZATION` — пусто (полная точность) или `int8`. На проверке GigaAM-v3 тексты почти
-  совпали, int8 меньше в 4 раза (225 МБ) и в 1.4 раза быстрее — вариант для слабых машин;
+- `ASR_QUANTIZATION` — пусто (полная точность) или `int8`: в 4 раза меньше (GigaAM-v4 — 250 МБ)
+  и примерно в 1.4 раза быстрее; на проверке GigaAM-v3 тексты почти совпали — вариант для слабых
+  машин;
 - `ASR_THREADS` (4), `ASR_IDLE_UNLOAD` (600 с), `ASR_PORT` (5093);
 - лимиты: `ASR_MAX_MB` (25 МБ на файл) и `ASR_MAX_SECONDS` (600 с; более длинная запись
   обрезается). Декодирование и распознавание идут по одному запросу за раз.

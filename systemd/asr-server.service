@@ -6,8 +6,8 @@ Documentation=https://github.com/Plasmoid77/telegram-mcp-preset/blob/main/docs/O
 Type=simple
 WorkingDirectory=@AGENT_DIR@/asr
 # Any onnx-asr model name or Hugging Face repo; weights download on first use to ~/.cache/huggingface
-Environment=ASR_MODEL=gigaam-v3-e2e-rnnt
-# Empty = full precision (GigaAM-v3: 885 MB, best accuracy); int8 = 225 MB, slightly faster
+Environment=ASR_MODEL=gigaam-v4-e2e-rnnt
+# Empty = full precision (GigaAM-v4: 950 MB, best accuracy); int8 = 250 MB, slightly faster
 Environment=ASR_QUANTIZATION=
 Environment=ASR_PORT=5093
 Environment=ASR_THREADS=4

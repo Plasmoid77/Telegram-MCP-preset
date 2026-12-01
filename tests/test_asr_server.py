@@ -37,7 +37,7 @@ class AsrHttp(unittest.TestCase):
             cls.calls.append((data, language, timestamps))
             return "Привет, мир. Пока.", 3.5, [(0.0, 1.2, "Привет, мир."), (1.5, 3.5, "Пока.")]
 
-        asr.transcribe = fake
+        cls.real_transcribe, asr.transcribe = asr.transcribe, fake
         cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), asr.Handler)
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
         cls.url = f"http://127.0.0.1:{cls.srv.server_address[1]}"
@@ -46,6 +46,7 @@ class AsrHttp(unittest.TestCase):
     def tearDownClass(cls):
         cls.srv.shutdown()
         cls.srv.server_close()
+        asr.transcribe = cls.real_transcribe
 
     def post(self, fields, path="/v1/audio/transcriptions"):
         body, ctype = multipart(fields)
@@ -58,7 +59,7 @@ class AsrHttp(unittest.TestCase):
 
     def test_json_like_telegram_mcp_sends_it(self):
         voice = b"OggS\x00fake-opus-bytes\r\n--not-a-boundary"
-        code, ctype, body = self.post({"model": "gigaam-v3-e2e-rnnt", "response_format": "json",
+        code, ctype, body = self.post({"model": "gigaam-v4-e2e-rnnt", "response_format": "json",
                                        "language": "ru", "file": ("voice.ogg", voice, "audio/ogg")})
         self.assertEqual(code, 200)
         self.assertIn("application/json", ctype)
@@ -93,6 +94,51 @@ class AsrHttp(unittest.TestCase):
         with urllib.request.urlopen(self.url + "/health") as r:
             d = json.loads(r.read())
         self.assertEqual(d["data"][0]["id"], asr.MODEL)
+
+
+class Chunking(unittest.TestCase):
+    """Long audio reaches the model in chunks merged across pauses, not one piece per pause."""
+
+    def setUp(self):
+        self.seen = []
+        test = self
+
+        class Seg:
+            def __init__(self, a, b, t):
+                self.start, self.end, self.text = a, b, t
+
+        class Chunked:
+            def recognize(self, wav, sample_rate, **kw):
+                return [Seg(0.0, 19.0, " Первая фраза, вторая. "), Seg(20.0, 30.0, " ")]
+
+        class Asr:
+            def recognize(self, wav, sample_rate, **kw):
+                test.seen.append("whole")
+                return " Коротко. "
+
+            def with_vad(self, vad, **opts):
+                test.seen.append(opts)
+                return Chunked()
+
+        self.saved = asr.decode, asr._models
+        asr.decode = lambda data: [0.0] * int(float(data) * asr.SR)
+        asr._models = lambda: (Asr(), object())
+
+    def tearDown(self):
+        asr.decode, asr._models = self.saved
+
+    def test_short_audio_in_one_pass(self):
+        self.assertEqual(asr.transcribe(b"5"), ("Коротко.", 5.0, [(0.0, 5.0, "Коротко.")]))
+        self.assertEqual(self.seen, ["whole"])
+
+    def test_long_audio_chunks_up_to_20s_and_drops_empty_ones(self):
+        text, dur, segments = asr.transcribe(b"30")
+        self.assertEqual((text, dur, segments), ("Первая фраза, вторая.", 30.0, [(0.0, 19.0, "Первая фраза, вторая.")]))
+        self.assertEqual(self.seen, [{"max_speech_duration_s": 20, "min_silence_duration_ms": 3000}])
+
+    def test_timeline_uses_shorter_chunks(self):
+        asr.transcribe(b"5", timestamps=True)
+        self.assertEqual(self.seen, [{"max_speech_duration_s": 10, "min_silence_duration_ms": 3000}])
 
 
 @unittest.skipUnless(shutil.which("ffmpeg") and importlib.util.find_spec("numpy"), "needs ffmpeg and numpy")

@@ -1,11 +1,13 @@
 [project]
 name = "asr-server"
-version = "1.0.0"
-description = "Local OpenAI-compatible /v1/audio/transcriptions server on onnx-asr (Telegram-MCP-preset)"
-requires-python = ">=3.10"
+version = "1.1.0"
+description = "Local OpenAI-compatible /v1/audio/transcriptions server on onnx-asr (telegram-mcp-preset)"
+requires-python = ">=3.11"
 dependencies = [
-    # Any onnx-asr model: GigaAM v2/v3, Parakeet, Canary, Whisper, Vosk, T-one, ... (MIT)
-    "onnx-asr[cpu,hub]==0.12.0",
+    # Any onnx-asr model: GigaAM v2/v3/v4, Parakeet, Canary, Whisper, Vosk, T-one, ... (MIT).
+    # Pinned to the commit that added GigaAM-v4: no PyPI release has it yet (0.12.0 is older).
+    # Move back to a version pin ("onnx-asr[cpu,hub]==X") once one is out.
+    "onnx-asr[cpu,hub] @ git+https://github.com/istupakov/onnx-asr@0f2e6efc380e4eeef6f63df97fff3f7cc6813cff",
 ]
 
 [tool.uv]
