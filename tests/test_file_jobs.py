@@ -21,6 +21,17 @@ import broker
 import file_jobs
 import mcp
 
+GROUP = -100200
+
+
+class MediaUpstream(FakeUpstream):
+    def catalog(self):
+        tools = super().catalog()
+        for tool in tools:
+            if tool["name"] == "send_file":
+                tool["inputSchema"]["properties"] = {"topic_id": {"type": "integer"}}
+        return tools
+
 
 def png(width, height, color):
     def chunk(kind, data):
@@ -35,8 +46,9 @@ class FileJobs(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.docs = {mid: (".jpg", f"photo {mid}".encode(), None) for mid in range(1, 17)}
         self.payload = None
-        self.upstream = FakeUpstream([*UPSTREAM_TOOLS, "download_media"], {
-            "get_message_context": lambda args: {"results": [{"id": args["message_id"]}]},
+        self.meta = {}  # message id -> extra get_message_context fields (sender_id, reply_to, grouped_id)
+        self.upstream = MediaUpstream([*UPSTREAM_TOOLS, "download_media"], {
+            "get_message_context": lambda args: {"results": [self.row(args["message_id"])]},
             "download_media": self.download, "send_file": self.send,
         })
         self.run = self.new_run()
@@ -45,9 +57,12 @@ class FileJobs(unittest.TestCase):
         args = dict(chat=100, scope="owner", private=True, files_dir=str(self.root))
         return broker.Run(self.upstream, CFG, **(args | overrides))
 
+    def group_run(self, **overrides):
+        return self.new_run(**(dict(chat=GROUP, scope="chat", private=False, group_requests={81: None}) | overrides))
+
     def download(self, args):
         self.assertEqual(set(args), {"file_path", "chat_id", "message_id", "include_metadata"})
-        self.assertEqual(args["chat_id"], 100)
+        self.assertEqual(args["chat_id"], self.run.chat)
         self.assertIs(args["include_metadata"], True)
         suffix, data, name = self.docs[args["message_id"]]
         path = Path(args["file_path"]).with_suffix(suffix)
@@ -57,13 +72,17 @@ class FileJobs(unittest.TestCase):
         return {"path": str(path), "original_filename": name, "size_bytes": len(data), "sha256": "unused"}
 
     def send(self, args):
-        self.assertEqual(args["chat_id"], 100)
+        self.assertEqual(args["chat_id"], self.run.chat)
         self.assertEqual(args["parse_mode"], "plain")
         self.assertIs(args["force_document"], True)
         path = Path(args["file_path"])
         self.assertEqual(path.parent.parent, self.root)
         self.payload = path.read_bytes()
-        return f"File sent to chat 100 from {path}.\nMessageIDs: [56]"
+        return f"File sent to chat {self.run.chat} from {path}.\nMessageIDs: [56]"
+
+    def row(self, mid):
+        """What get_message_context reports: by default every message is the owner's (100)."""
+        return {"id": mid, "sender_id": 100, **self.meta.get(mid, {})}
 
     def job(self, fmt, ids, **args):
         result = self.run.call(file_jobs.TOOL, {"format": fmt, "message_ids": ids, **args})
@@ -74,12 +93,12 @@ class FileJobs(unittest.TestCase):
         self.assertTrue(result["isError"], result)
         self.assertIn(message, result["content"][0]["text"])
 
-    def test_catalog_and_calls_are_owner_dm_only(self):
+    def test_catalog_denies_guest_dm_and_relay_and_keeps_owner_dm_restrictions(self):
         self.assertIn(file_jobs.TOOL, self.run.catalog)
         for override in ({"scope": "chat", "chat": 101},
-                         {"scope": "chat", "private": False, "chat": -200, "by_owner": True},
                          {"scope": "relay", "message_id": 1},
-                         {"private": False}, {"by_owner": False}, {"files_dir": None}):
+                         {"scope": "relay", "private": False, "chat": GROUP, "message_id": 1},
+                         {"by_owner": False}, {"files_dir": None}):
             with self.subTest(override=override):
                 run = self.new_run(**override)
                 self.assertNotIn(file_jobs.TOOL, run.catalog)
@@ -89,6 +108,65 @@ class FileJobs(unittest.TestCase):
         self.assertFalse(self.upstream.calls)
         self.upstream.tools = UPSTREAM_TOOLS
         self.assertNotIn(file_jobs.TOOL, self.new_run().catalog)
+
+    def test_group_member_and_owner_can_process_only_in_the_current_group(self):
+        for scope, by_owner in (("chat", False), ("chat", True), ("owner", True)):
+            with self.subTest(scope=scope, by_owner=by_owner):
+                self.run = self.group_run(scope=scope, by_owner=by_owner)
+                self.upstream.calls.clear()
+                self.assertIn(file_jobs.TOOL, self.run.catalog)
+                for raw in ("send_file", "download_media", "read_file", "call_telegram_tool"):
+                    self.assertNotIn(raw, self.run.catalog)
+                self.assert_error(self.run.call("get_history", {"chat_id": 100}), "Blocked")
+                for override in ({"chat_id": 100}, {"topic_id": 100}, {"reply_to": 100}, {"request_id": 100}):
+                    self.assertTrue(self.job("zip", [1], **override)["isError"])
+                self.assert_error(self.job("zip", [{"chat_id": 100, "message_id": 1}]), "Telegram message IDs")
+                self.assertFalse(self.upstream.calls)
+                self.assertFalse(self.job("zip", [1])["isError"])
+                self.assertEqual(self.run.sent, 1)
+                self.assertEqual([(name, args["chat_id"]) for name, args in self.upstream.calls],
+                                 [("get_message_context", GROUP), ("get_message_context", GROUP),
+                                  ("get_media_info", GROUP), ("download_media", GROUP), ("send_file", GROUP)])
+
+    def test_message_id_that_exists_only_in_another_chat_is_rejected(self):
+        self.run = self.group_run()
+        self.upstream.answers["get_message_context"] = (
+            lambda args: {"results": [{"id": 90}] if args["chat_id"] == 100 else
+                          [self.row(81)] if args["message_id"] == 81 else []})
+        self.assert_error(self.job("zip", [90]), "Could not verify attachments for message 90")
+        self.assertEqual(self.upstream.calls[-1],
+                         ("get_message_context", {"chat_id": GROUP, "message_id": 90, "context_size": 0}))
+
+    def test_group_needs_upstream_file_reply_support(self):
+        with patch.object(self.upstream, "catalog", return_value=FakeUpstream(self.upstream.tools).catalog()):
+            self.assertNotIn(file_jobs.TOOL, self.group_run().catalog)
+            self.assertIn(file_jobs.TOOL, self.new_run().catalog)
+
+    def test_group_routing_uses_forum_topic_or_request_id(self):
+        for topic, target in ((None, 81), (1, 81), (33, 33)):
+            with self.subTest(topic=topic):
+                self.run = self.group_run(group_requests={81: topic})
+                self.assertFalse(self.job("zip", [1])["isError"])
+                self.assertEqual(self.upstream.calls[-1][1]["topic_id"], target)
+        self.run = self.group_run(group_requests={81: 31, 82: 32})
+        self.upstream.calls.clear()
+        self.assert_error(self.job("zip", [1]), "multiple addressed requests")
+        self.assert_error(self.job("zip", [1], request_id=32), "addressed to the bot")
+        self.assertFalse(self.upstream.calls)
+        self.assertFalse(self.job("zip", [1], request_id=82)["isError"])
+        self.assertEqual(self.upstream.calls[-1][1]["topic_id"], 32)
+
+    def test_group_caps_file_count_and_input_and_output_sizes(self):
+        self.run = self.group_run()
+        schema = self.run.catalog[file_jobs.TOOL]["inputSchema"]["properties"]
+        self.assertEqual(schema["message_ids"]["maxItems"], 16)
+        self.assert_error(self.job("zip", list(range(1, 18))), "1–16")
+        self.assertFalse(self.upstream.calls)
+        with patch.object(file_jobs, "GROUP_MAX_BYTES", 16):
+            self.assert_error(self.job("zip", [1, 2, 3]), "total input limit")
+            self.run = self.group_run()  # the failed job used up this run's budget
+            self.assert_error(self.job("zip", [1]), "output limit")
+        self.assertFalse(self.run.effects)
 
     def test_zip_sends_all_sixteen_in_requested_order_with_safe_unique_names(self):
         self.docs[2] = (".txt", b"doc", "../../bad:?.txt")
@@ -102,6 +180,7 @@ class FileJobs(unittest.TestCase):
         self.assertTrue(self.run.effects)
         self.assertEqual([args["message_id"] for name, args in self.upstream.calls if name == "download_media"], ids)
         self.assertEqual(self.upstream.calls[-1][1]["caption"], "*literal*")
+        self.assertNotIn("topic_id", self.upstream.calls[-1][1])
         with ZipFile(io.BytesIO(self.payload)) as archive:
             names = archive.namelist()
             self.assertEqual(names[:4], ["01-bad__.txt", "02-bad__.txt", "03-input-03.mp4", "04-input-04.jpg"])
@@ -126,6 +205,91 @@ class FileJobs(unittest.TestCase):
         self.assertEqual([name for name, _ in self.upstream.calls],
                          ["get_message_context", "download_media"] * 2)
         self.assertFalse(self.run.effects)
+
+    def test_protected_group_reports_telegram_content_protection(self):
+        self.run = self.group_run()
+        self.upstream.answers["download_media"] = "Saving media from this Telegram chat is restricted."
+        self.assert_error(self.job("zip", [1]), "Telegram content protection prevents saving media from this chat")
+        self.assertEqual([name for name, _ in self.upstream.calls],
+                         ["get_message_context", "get_message_context", "get_media_info", "download_media"])
+        self.assertFalse(self.run.effects)
+
+    def test_group_member_may_use_only_the_requests_own_replied_album_and_own_messages(self):
+        self.run = self.group_run(group_requests={81: None})
+        self.meta = {81: {"sender_id": 7, "reply_to": 70, "grouped_id": 5},   # the request, in album 5
+                     70: {"sender_id": 8, "grouped_id": 6},                    # what it replies to, album 6
+                     71: {"sender_id": 8, "grouped_id": 6}, 72: {"sender_id": 9, "grouped_id": 5},
+                     73: {"sender_id": 7}, 74: {"sender_id": 9}, 75: {"sender_id": 9, "grouped_id": 99}}
+        for mid in (81, 70, 71, 72, 73, 74, 75):
+            self.docs[mid] = (".jpg", b"x", None)
+        self.assertFalse(self.job("zip", [81, 70, 71, 72, 73])["isError"])
+        self.run = self.group_run(group_requests={81: None})
+        for mid in (74, 75):
+            with self.subTest(mid=mid):
+                self.upstream.calls.clear()
+                self.assert_error(self.job("pdf" if mid == 75 else "zip", [mid]), "not part of this request")
+                self.assertNotIn("download_media", [name for name, _ in self.upstream.calls])
+        self.meta[81]["sender_id"] = 100  # the owner's request: any message of the group
+        self.run = self.group_run(group_requests={81: None})
+        self.assertFalse(self.job("zip", [74])["isError"])
+
+    def test_group_request_that_cannot_be_verified_is_refused(self):
+        self.run = self.group_run(group_requests={81: None})
+        self.meta = {81: {"sender_id": None}}
+        self.assert_error(self.job("zip", [1]), "Could not verify the request")
+        self.assertNotIn("download_media", [name for name, _ in self.upstream.calls])
+
+    def test_group_run_has_two_jobs_a_shared_byte_budget_and_no_repeats(self):
+        self.run = self.group_run()
+        self.assertFalse(self.job("zip", [1])["isError"])
+        self.assert_error(self.job("zip", [1]), "already run")
+        self.assertFalse(self.job("zip", [2])["isError"])
+        self.assert_error(self.job("zip", [3]), "At most 2")
+        self.run = self.group_run()
+        self.docs[1] = self.docs[2] = (".jpg", b"x" * 600, None)
+        with patch.object(file_jobs, "GROUP_MAX_BYTES", 1000):  # 600 + 600 bytes > 1000 across two jobs
+            self.assertFalse(self.job("zip", [1])["isError"])
+            self.assert_error(self.job("zip", [2]), "total input limit")
+
+    def test_group_refuses_a_declared_oversize_document_before_downloading_it(self):
+        self.run = self.group_run()
+        real = ("MessageMediaDocument(nopremium=False, spoiler=False, video=True, round=False, voice=False, "
+                "document=Document(id=5210696830798575453, access_hash=8613029911249491812, "
+                "file_reference=b'\\x05\\x00(\\xb6)k\\x10[', "
+                "date=datetime.datetime(2026, 11, 28, 8, 24, 20, tzinfo=datetime.timezone.utc), "
+                "mime_type='video/mp4', size=11207018, dc_id=2, attributes=[DocumentAttributeVideo(duration=32.0, "
+                "w=720, h=1280)], thumbs=[PhotoStrippedSize(type='i', bytes=b'\\x01'), "
+                "PhotoSize(type='m', w=180, h=320, size=12345)], video_thumbs=[]), ttl_seconds=None)")
+        self.upstream.answers["get_media_info"] = real  # copied from the live server (get_media_info)
+        self.assertEqual(file_jobs.declared_size(self.upstream, GROUP, 1, time.monotonic() + 5), 11207018)
+        with patch.object(file_jobs, "GROUP_MAX_BYTES", 10_000_000):
+            self.assert_error(self.job("zip", [1]), "total input limit")
+        self.assertNotIn("download_media", [name for name, _ in self.upstream.calls])
+        self.run = self.group_run()
+        self.upstream.answers["get_media_info"] = "MessageMediaDocument(document=Document(id=1, size=?))"
+        self.assert_error(self.job("zip", [1]), "Could not check the size")
+        self.upstream.answers["get_media_info"] = "MessageMediaPhoto(photo=Photo(id=1), ttl_seconds=None)"
+        self.assertIsNone(file_jobs.declared_size(self.upstream, GROUP, 1, time.monotonic() + 5))
+
+    def test_mixed_run_gets_the_strictest_rights_whatever_request_id_the_model_names(self):
+        self.meta = {81: {"sender_id": 100}, 82: {"sender_id": 7}, 74: {"sender_id": 9}, 73: {"sender_id": 7}}
+        for mid in (73, 74, 82):
+            self.docs[mid] = (".jpg", b"x", None)
+        for request_id in (81, 82):
+            with self.subTest(request_id=request_id):
+                self.run = self.group_run(group_requests={81: None, 82: None})
+                self.assert_error(self.job("zip", [74], request_id=request_id), "not part of this request")
+        self.run = self.group_run(group_requests={81: None, 82: None})
+        self.assertFalse(self.job("zip", [82, 73], request_id=81)["isError"])
+
+    def test_channel_or_anonymous_sender_gets_no_own_messages_rule(self):
+        self.meta = {81: {"sender_id": GROUP}, 74: {"sender_id": GROUP}}
+        self.docs[74] = (".jpg", b"x", None)
+        self.run = self.group_run()
+        self.assert_error(self.job("zip", [74]), "not part of this request")
+        self.docs[81] = (".jpg", b"x", None)
+        self.run = self.group_run()
+        self.assertFalse(self.job("zip", [81])["isError"])  # the request's own attachment still works
 
     def test_rejects_multiple_embedded_attachments_before_downloading(self):
         self.upstream.answers["get_message_context"] = {"results": [

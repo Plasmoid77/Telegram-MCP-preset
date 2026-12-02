@@ -653,6 +653,16 @@ class Execute(Base):
         p.start()
         self.addCleanup(p.stop)
 
+    def test_group_run_gets_files_dir_and_only_addressed_request_ids_and_topics(self):
+        new = [msg(81, 5, sender=GUEST, topic=31, reply_to=54), msg(82, 4, sender=OWNER, topic=32)]
+        context = [msg(54, 6, sender=GUEST, topic=31)]
+        with mock.patch.object(D.broker, "Run", wraps=D.broker.Run) as run, \
+                mock.patch.object(D.harnesses, "run", return_value=D.harnesses.Result(True, 0, False)):
+            summary = D.execute("http://x", self.cfg, "group", GROUP, new, context)
+        self.assertTrue(summary["ok"])
+        self.assertEqual(run.call_args.kwargs["group_requests"], {81: 31, 82: 32})
+        self.assertEqual(run.call_args.kwargs["files_dir"], self.cfg["FILES_DIR"])
+
     def execute(self, results, kind="owner", send=False):
         calls = []
 

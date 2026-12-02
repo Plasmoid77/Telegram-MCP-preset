@@ -1,4 +1,4 @@
-"""Local, bounded media jobs for the owner. Paths and ffmpeg arguments stay in the broker."""
+"""Local, bounded media jobs. Paths and ffmpeg arguments stay in the broker."""
 import json
 import re
 import resource
@@ -16,6 +16,9 @@ TOOL = "process_media"
 UPSTREAM_TOOLS = {"get_message_context", "download_media", "send_file"}
 MAX_FILES = 32
 MAX_BYTES = 100 * 1024**2
+GROUP_MAX_FILES = 16
+GROUP_MAX_BYTES = 50 * 1024**2  # per request (run), across its jobs
+GROUP_MAX_JOBS = 2
 JOB_SECONDS = 120
 DOWNLOAD_SECONDS = 25
 SEND_SECONDS = 60
@@ -50,16 +53,16 @@ def remaining(deadline, cap=JOB_SECONDS):
     return min(seconds, cap)
 
 
-def validate(args):
+def validate(args, *, max_files):
     if not isinstance(args, dict) or set(args) - {"format", "message_ids", "caption", "max_side"}:
         raise FileJobError("Invalid media job arguments.")
     fmt, ids = args.get("format"), args.get("message_ids")
     if not isinstance(fmt, str) or fmt not in OUTPUTS:
         raise FileJobError("Choose zip, pdf, jpg, png, webp or mp3.")
-    if (not isinstance(ids, list) or not 1 <= len(ids) <= MAX_FILES
+    if (not isinstance(ids, list) or not 1 <= len(ids) <= max_files
             or any(type(mid) is not int or not 1 <= mid <= MAX_MESSAGE_ID for mid in ids)
             or len(set(ids)) != len(ids)):
-        raise FileJobError(f"Provide 1–{MAX_FILES} distinct positive Telegram message IDs in order.")
+        raise FileJobError(f"Provide 1–{max_files} distinct positive Telegram message IDs in order.")
     if fmt not in ("zip", "pdf") and len(ids) != 1:
         raise FileJobError("This conversion takes exactly one message ID.")
     if "max_side" in args:
@@ -85,6 +88,40 @@ def call_deadline(deadline, cap):
     return min(deadline, time.monotonic() + cap)
 
 
+def message_row(upstream, chat, mid, deadline):
+    """The upstream's own view of one message (sender_id, reply_to, grouped_id, rich_media), or None."""
+    try:
+        reply = upstream.tool_result("get_message_context", {"chat_id": chat, "message_id": mid,
+                                     "context_size": 0}, deadline=call_deadline(deadline, DOWNLOAD_SECONDS))
+        data = json.loads(result_text(reply))
+    except (OSError, ValueError, RuntimeError):
+        return None
+    rows = data.get("results") if isinstance(data, dict) else None
+    for row in rows if isinstance(rows, list) else []:
+        if isinstance(row, dict) and type(row.get("id")) is int and row["id"] == mid:
+            return row
+    return None
+
+
+def declared_size(upstream, chat, mid, deadline):
+    """A document's size as Telegram reports it before any download, or None when unknown."""
+    try:
+        reply = upstream.tool_result("get_media_info", {"chat_id": chat, "message_id": mid},
+                                     deadline=call_deadline(deadline, DOWNLOAD_SECONDS))
+    except (OSError, ValueError, RuntimeError):
+        return None
+    info = result_text(reply)
+    if not info.startswith("MessageMediaDocument("):
+        return None  # photos and the like: small, checked after the download
+    # Telethon's repr: ...document=Document(id=.., file_reference=b'..', date=datetime.datetime(..),
+    # mime_type='video/mp4', size=11207018, dc_id=.. - the size right after mime_type is the file's.
+    match = re.search(r"\bdocument=Document\(.*?\bmime_type=(?:'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"), size=(\d+)",
+                      info, re.S)
+    if not match:
+        raise FileJobError(f"Could not check the size of the document in message {mid}.")
+    return int(match.group(1))
+
+
 def check_attachments(upstream, chat, mid, deadline):
     try:
         reply = upstream.tool_result("get_message_context", {"chat_id": chat, "message_id": mid,
@@ -100,7 +137,7 @@ def check_attachments(upstream, chat, mid, deadline):
                 if isinstance(media, list):
                     if len(media) > 1:
                         raise FileJobError(f"Message {mid} is a rich post with multiple embedded attachments.")
-                    return
+                    return row
     raise FileJobError(f"Could not verify attachments for message {mid}.")
 
 
@@ -125,6 +162,8 @@ def download(upstream, chat, mid, requested, deadline):
         reason = ""
         if answer.startswith("No media found"):
             reason = " No downloadable media."
+        elif answer == "Saving media from this Telegram chat is restricted.":
+            reason = " Telegram content protection prevents saving media from this chat."
         elif answer.startswith(("Saving ", "Message data is restricted")):
             reason = " Telegram restricts saving this media."
         elif answer.startswith("Media is too large"):
@@ -175,7 +214,7 @@ def limit_ffmpeg_memory():
     resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
 
 
-def convert(ffmpeg, source, output, fmt, side, deadline):
+def convert(ffmpeg, source, output, fmt, side, deadline, max_bytes):
     if fmt == "mp3":
         global_flags = ["-abort_on", "empty_output"]
         demuxers, input_flags = AUDIO_FORMATS, []
@@ -192,7 +231,7 @@ def convert(ffmpeg, source, output, fmt, side, deadline):
                "-max_pixels", str(MAX_PIXELS), "-protocol_whitelist", "file", "-format_whitelist", demuxers,
                "-max_streams", str(FFMPEG_MAX_STREAMS), "-probesize", "5000000", "-analyzeduration", "5000000",
                *input_flags, "-i", str(source), "-map_metadata", "-1", "-map_chapters", "-1",
-               "-threads", "1", *flags, "-fs", str(MAX_BYTES + 1), str(output)]
+               "-threads", "1", *flags, "-fs", str(max_bytes + 1), str(output)]
     try:
         subprocess.run(command, check=True, timeout=remaining(deadline, CONVERT_SECONDS),
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -201,15 +240,15 @@ def convert(ffmpeg, source, output, fmt, side, deadline):
         raise FileJobError("Media conversion timed out.") from None
     except subprocess.SubprocessError:
         raise FileJobError("Media conversion failed. Check the format, track and image dimensions.") from None
-    check_output(output)
+    check_output(output, max_bytes)
 
 
-def check_output(path):
+def check_output(path, max_bytes):
     size = path.stat().st_size
     if not size:
         raise FileJobError("Media processing produced an empty file.")
-    if size > MAX_BYTES:
-        raise FileJobError("Result exceeds the 100 MiB output limit.")
+    if size > max_bytes:
+        raise FileJobError(f"Result exceeds the {max_bytes // 1024**2} MiB output limit.")
 
 
 def jpeg_dimensions(jpeg):
@@ -229,15 +268,15 @@ def jpeg_dimensions(jpeg):
     raise FileJobError("Could not read the dimensions of the converted image.")
 
 
-def make_pdf(output, inputs, ffmpeg, deadline):
+def make_pdf(output, inputs, ffmpeg, deadline, max_bytes):
     # A small image-only PDF: catalog, page tree, and three objects per page.
     # All PDF syntax is generated here. No source metadata or filenames are interpolated.
     with output.open("wb") as pdf:
         offsets = [0]
 
         def write_obj(body, stream=None):
-            if pdf.tell() + len(body) + (len(stream) if stream is not None else 0) > MAX_BYTES:
-                raise FileJobError("Result exceeds the 100 MiB output limit.")
+            if pdf.tell() + len(body) + (len(stream) if stream is not None else 0) > max_bytes:
+                raise FileJobError(f"Result exceeds the {max_bytes // 1024**2} MiB output limit.")
             number = len(offsets)
             offsets.append(pdf.tell())
             pdf.write(f"{number} 0 obj\n".encode("ascii"))
@@ -254,7 +293,7 @@ def make_pdf(output, inputs, ffmpeg, deadline):
         write_obj(f"<< /Type /Pages /Count {len(inputs)} /Kids [{kids}] >>".encode("ascii"))
         scratch = output.with_name("page.jpg")
         for index, (source, _) in enumerate(inputs):
-            convert(ffmpeg, source, scratch, "jpg", PDF_SIDE, deadline)
+            convert(ffmpeg, source, scratch, "jpg", PDF_SIDE, deadline, max_bytes)
             jpeg = scratch.read_bytes()
             scratch.unlink()
             width, height = jpeg_dimensions(jpeg)
@@ -286,7 +325,11 @@ def sweep_stale_jobs(root):
             shutil.rmtree(path, ignore_errors=True)
 
 
-def process(upstream, root, chat, job, on_send):
+def process(upstream, root, chat, job, on_send, *, max_bytes, destination=None, allow=None, input_budget=None,
+            usage=None):
+    """allow(row): may this message be used (group requests by non-owners); input_budget: bytes left
+    for this run's jobs (groups), checked before each download when the size is declared; usage["bytes"]
+    grows with every downloaded byte, also when the job fails later."""
     fmt, ids, caption, side = job
     ffmpeg = shutil.which("ffmpeg") if fmt != "zip" else None
     if fmt != "zip" and not ffmpeg:
@@ -297,12 +340,22 @@ def process(upstream, root, chat, job, on_send):
     with TemporaryDirectory(prefix=JOB_PREFIX, dir=root) as tmp:
         directory = Path(tmp)
         inputs, total = [], 0
+        limit = max_bytes if input_budget is None else min(max_bytes, input_budget)
         for index, mid in enumerate(ids, 1):
-            check_attachments(upstream, chat, mid, deadline)
+            row = check_attachments(upstream, chat, mid, deadline)
+            if allow is not None and not allow(row):
+                raise FileJobError(f"Message {mid} is not part of this request: in a group only the request's own "
+                                   "attachments, the message it replies to, their albums and the requester's own "
+                                   "messages can be used.")
+            declared = declared_size(upstream, chat, mid, deadline) if input_budget is not None else None
+            if declared is not None and total + declared > limit:
+                raise FileJobError(f"Attachments exceed the {limit // 1024**2} MiB total input limit.")
             path, size, original = download(upstream, chat, mid, directory / f"input-{index:02d}", deadline)
             total += size
-            if total > MAX_BYTES:
-                raise FileJobError("Attachments exceed the 100 MiB total input limit.")
+            if usage is not None:
+                usage["bytes"] = usage.get("bytes", 0) + size
+            if total > limit:
+                raise FileJobError(f"Attachments exceed the {limit // 1024**2} MiB total input limit.")
             inputs.append((path, archive_name(index, path, original)))
 
         output = directory / OUTPUTS[fmt]
@@ -312,17 +365,19 @@ def process(upstream, root, chat, job, on_send):
                     remaining(deadline)
                     archive.write(path, name)  # preserve bytes, avoid recompressing media or extracting anything
         elif fmt == "pdf":
-            make_pdf(output, inputs, ffmpeg, deadline)
+            make_pdf(output, inputs, ffmpeg, deadline, max_bytes)
         else:
-            convert(ffmpeg, inputs[0][0], output, fmt, side, deadline)
-        check_output(output)
+            convert(ffmpeg, inputs[0][0], output, fmt, side, deadline, max_bytes)
+        check_output(output, max_bytes)
 
+        send_args = {"chat_id": chat, "file_path": str(output), "caption": caption,
+                     "force_document": True, "parse_mode": "plain"}
+        if destination is not None:
+            send_args["topic_id"] = destination  # upstream forwards this as Telethon's reply_to
         send_deadline = call_deadline(deadline, SEND_SECONDS)
         on_send()  # upstream might deliver even if the connection drops before confirmation
         try:
-            answer = result_text(upstream.tool_result("send_file", {"chat_id": chat, "file_path": str(output),
-                                 "caption": caption, "force_document": True, "parse_mode": "plain"},
-                                 deadline=send_deadline))
+            answer = result_text(upstream.tool_result("send_file", send_args, deadline=send_deadline))
         except (OSError, ValueError, RuntimeError):
             answer = ""
         lines = answer.splitlines()
