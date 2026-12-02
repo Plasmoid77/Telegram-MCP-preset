@@ -1,6 +1,7 @@
 """Local, bounded media jobs for the owner. Paths and ffmpeg arguments stay in the broker."""
 import json
 import re
+import resource
 import shutil
 import stat
 import struct
@@ -12,7 +13,7 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 TOOL = "process_media"
-UPSTREAM_TOOLS = {"download_media", "send_file"}
+UPSTREAM_TOOLS = {"get_message_context", "download_media", "send_file"}
 MAX_FILES = 32
 MAX_BYTES = 100 * 1024**2
 JOB_SECONDS = 120
@@ -20,6 +21,10 @@ DOWNLOAD_SECONDS = 25
 SEND_SECONDS = 60
 CONVERT_SECONDS = 20
 LATE_DOWNLOAD_SECONDS = 185  # preset's upstream server timeout (180 s) plus margin
+STALE_JOB_SECONDS = 3600
+JOB_PREFIX = ".agent-media-"
+FFMPEG_ADDRESS_SPACE = 1024**3
+FFMPEG_MAX_STREAMS = 32
 MAX_CAPTION = 500
 MIN_SIDE, MAX_SIDE, PDF_SIDE = 16, 4096, 2400
 MAX_PIXELS = 40_000_000
@@ -75,12 +80,35 @@ def result_text(result):
                    if isinstance(block, dict) and isinstance(block.get("text"), str))
 
 
+def call_deadline(deadline, cap):
+    remaining(deadline)
+    return min(deadline, time.monotonic() + cap)
+
+
+def check_attachments(upstream, chat, mid, deadline):
+    try:
+        reply = upstream.tool_result("get_message_context", {"chat_id": chat, "message_id": mid,
+                                     "context_size": 0}, deadline=call_deadline(deadline, DOWNLOAD_SECONDS))
+        data = json.loads(result_text(reply))
+    except (OSError, ValueError, RuntimeError):
+        data = None
+    rows = data.get("results") if isinstance(data, dict) else None
+    if isinstance(rows, list):
+        for row in rows:
+            if isinstance(row, dict) and type(row.get("id")) is int and row["id"] == mid:
+                media = row.get("rich_media", [])
+                if isinstance(media, list):
+                    if len(media) > 1:
+                        raise FileJobError(f"Message {mid} is a rich post with multiple embedded attachments.")
+                    return
+    raise FileJobError(f"Could not verify attachments for message {mid}.")
+
+
 def download(upstream, chat, mid, requested, deadline):
-    timeout = remaining(deadline, DOWNLOAD_SECONDS)
     try:
         result = upstream.tool_result("download_media", {"chat_id": chat, "message_id": mid,
                                       "file_path": str(requested), "include_metadata": True},
-                                      timeout=timeout)
+                                      deadline=call_deadline(deadline, DOWNLOAD_SECONDS))
     except (OSError, ValueError, RuntimeError) as exc:
         # The stateless upstream may finish after disconnect, and its writable path
         # resolver creates missing parent directories. Sweep this exact path once more.
@@ -141,28 +169,37 @@ def image_format(path):
     raise FileJobError("Expected a JPEG, PNG, WebP or BMP image.")
 
 
+def limit_ffmpeg_memory():
+    soft, _ = resource.getrlimit(resource.RLIMIT_AS)
+    limit = FFMPEG_ADDRESS_SPACE if soft == resource.RLIM_INFINITY else min(soft, FFMPEG_ADDRESS_SPACE)
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+
+
 def convert(ffmpeg, source, output, fmt, side, deadline):
     if fmt == "mp3":
+        global_flags = ["-abort_on", "empty_output"]
         demuxers, input_flags = AUDIO_FORMATS, []
         flags = ["-map", "0:a:0", "-c:a", "libmp3lame", "-b:a", "128k", "-ac", "2", "-f", "mp3"]
     else:
+        global_flags = []
         demuxers = image_format(source)
         input_flags = ["-f", demuxers]
         scale = f"scale='min(iw,{side})':'min(ih,{side})':force_original_aspect_ratio=decrease,setsar=1"
         flags = ["-map", "0:v:0", "-frames:v", "1", "-vf", scale, *IMAGE_ENCODERS[fmt],
                  "-f", "image2", "-update", "1"]
-    command = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror", "-n",
+    command = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror", "-n", *global_flags,
                "-max_alloc", str(128 * 1024**2), "-filter_threads", "1", "-threads", "1",
                "-max_pixels", str(MAX_PIXELS), "-protocol_whitelist", "file", "-format_whitelist", demuxers,
+               "-max_streams", str(FFMPEG_MAX_STREAMS), "-probesize", "5000000", "-analyzeduration", "5000000",
                *input_flags, "-i", str(source), "-map_metadata", "-1", "-map_chapters", "-1",
                "-threads", "1", *flags, "-fs", str(MAX_BYTES + 1), str(output)]
     try:
         subprocess.run(command, check=True, timeout=remaining(deadline, CONVERT_SECONDS),
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       cwd=output.parent, env={"LANG": "C"})
+                       cwd=output.parent, env={"LANG": "C"}, preexec_fn=limit_ffmpeg_memory)
     except subprocess.TimeoutExpired:
         raise FileJobError("Media conversion timed out.") from None
-    except subprocess.CalledProcessError:
+    except subprocess.SubprocessError:
         raise FileJobError("Media conversion failed. Check the format, track and image dimensions.") from None
     check_output(output)
 
@@ -238,16 +275,30 @@ def make_pdf(output, inputs, ffmpeg, deadline):
         pdf.write(f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode("ascii"))
 
 
+def sweep_stale_jobs(root):
+    cutoff = time.time() - STALE_JOB_SECONDS
+    for path in root.glob(f"{JOB_PREFIX}*"):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISDIR(info.st_mode) and info.st_mtime < cutoff:
+            shutil.rmtree(path, ignore_errors=True)
+
+
 def process(upstream, root, chat, job, on_send):
     fmt, ids, caption, side = job
     ffmpeg = shutil.which("ffmpeg") if fmt != "zip" else None
     if fmt != "zip" and not ffmpeg:
         raise FileJobError("Install ffmpeg to convert media or make a PDF.")
     deadline = time.monotonic() + JOB_SECONDS
-    with TemporaryDirectory(prefix=".agent-media-", dir=Path(root).expanduser().resolve(strict=True)) as tmp:
+    root = Path(root).expanduser().resolve(strict=True)
+    sweep_stale_jobs(root)
+    with TemporaryDirectory(prefix=JOB_PREFIX, dir=root) as tmp:
         directory = Path(tmp)
         inputs, total = [], 0
         for index, mid in enumerate(ids, 1):
+            check_attachments(upstream, chat, mid, deadline)
             path, size, original = download(upstream, chat, mid, directory / f"input-{index:02d}", deadline)
             total += size
             if total > MAX_BYTES:
@@ -266,14 +317,16 @@ def process(upstream, root, chat, job, on_send):
             convert(ffmpeg, inputs[0][0], output, fmt, side, deadline)
         check_output(output)
 
-        timeout = remaining(deadline, SEND_SECONDS)
+        send_deadline = call_deadline(deadline, SEND_SECONDS)
         on_send()  # upstream might deliver even if the connection drops before confirmation
         try:
             answer = result_text(upstream.tool_result("send_file", {"chat_id": chat, "file_path": str(output),
                                  "caption": caption, "force_document": True, "parse_mode": "plain"},
-                                 timeout=timeout))
+                                 deadline=send_deadline))
         except (OSError, ValueError, RuntimeError):
             answer = ""
-        if answer.partition("\n")[0] != f"File sent to chat {chat} from {output}.":
+        lines = answer.splitlines()
+        if (len(lines) != 2 or lines[0] != f"File sent to chat {chat} from {output}."
+                or not re.fullmatch(r"MessageIDs: \[[ \t]*[1-9][0-9]*[ \t]*\]", lines[1])):
             raise FileJobError("File delivery was not confirmed. Check the chat before retrying.")
         return f"Sent {output.name} to this chat ({len(ids)} attachment{'s' if len(ids) != 1 else ''})."

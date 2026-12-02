@@ -1,11 +1,17 @@
 import io
+import os
+import resource
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 import wave
 import zlib
+from contextlib import contextmanager
+from http.client import IncompleteRead
 from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -13,6 +19,7 @@ from zipfile import ZipFile
 from helpers import CFG, UPSTREAM_TOOLS, FakeUpstream
 import broker
 import file_jobs
+import mcp
 
 
 def png(width, height, color):
@@ -28,8 +35,10 @@ class FileJobs(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.docs = {mid: (".jpg", f"photo {mid}".encode(), None) for mid in range(1, 17)}
         self.payload = None
-        self.upstream = FakeUpstream([*UPSTREAM_TOOLS, "download_media"],
-                                     {"download_media": self.download, "send_file": self.send})
+        self.upstream = FakeUpstream([*UPSTREAM_TOOLS, "download_media"], {
+            "get_message_context": lambda args: {"results": [{"id": args["message_id"]}]},
+            "download_media": self.download, "send_file": self.send,
+        })
         self.run = self.new_run()
 
     def new_run(self, **overrides):
@@ -91,7 +100,7 @@ class FileJobs(unittest.TestCase):
         self.assertNotIn(str(self.root), str(result))
         self.assertEqual(self.run.sent, 1)
         self.assertTrue(self.run.effects)
-        self.assertEqual([args["message_id"] for _, args in self.upstream.calls[:-1]], ids)
+        self.assertEqual([args["message_id"] for name, args in self.upstream.calls if name == "download_media"], ids)
         self.assertEqual(self.upstream.calls[-1][1]["caption"], "*literal*")
         with ZipFile(io.BytesIO(self.payload)) as archive:
             names = archive.namelist()
@@ -114,8 +123,30 @@ class FileJobs(unittest.TestCase):
 
         self.upstream.answers["download_media"] = protected
         self.assert_error(self.job("zip", [1, 2]), "Telegram restricts saving")
-        self.assertEqual([name for name, _ in self.upstream.calls], ["download_media", "download_media"])
+        self.assertEqual([name for name, _ in self.upstream.calls],
+                         ["get_message_context", "download_media"] * 2)
         self.assertFalse(self.run.effects)
+
+    def test_rejects_multiple_embedded_attachments_before_downloading(self):
+        self.upstream.answers["get_message_context"] = {"results": [
+            {"id": 1, "rich_media": [
+                {"type": "photo", "id": "9007199254740993"}, {"type": "photo", "id": "9007199254740994"},
+            ]},
+        ]}
+        with patch.object(file_jobs.shutil, "which", return_value="/test/ffmpeg"):
+            for fmt in ("zip", "pdf"):
+                with self.subTest(fmt=fmt):
+                    self.upstream.calls.clear()
+                    self.assert_error(self.job(fmt, [1]), "rich post with multiple embedded attachments")
+                    self.assertEqual(self.upstream.calls, [
+                        ("get_message_context", {"chat_id": 100, "message_id": 1, "context_size": 0}),
+                    ])
+                    self.assertFalse(self.run.effects)
+
+    def test_cannot_download_if_requested_message_metadata_is_missing(self):
+        self.upstream.answers["get_message_context"] = {"results": [{"id": 2}]}
+        self.assert_error(self.job("zip", [1]), "Could not verify attachments")
+        self.assertEqual([name for name, _ in self.upstream.calls], ["get_message_context"])
 
     def test_refuses_outside_paths_symlinks_and_size_mismatches(self):
         outside = Path(self.enterContext(tempfile.TemporaryDirectory())) / "outside.jpg"
@@ -150,6 +181,62 @@ class FileJobs(unittest.TestCase):
             self.assertTrue(self.run.effects)
             self.assertEqual(self.run.sent, 0)
 
+    def test_delivery_confirmation_requires_one_positive_message_id(self):
+        for ids in ("", "MessageIDs: [null]", "MessageIDs: []", "MessageIDs: [0]", "MessageIDs: [-1]",
+                    'MessageIDs: ["56"]', "MessageIDs: [true]", "MessageIDs: [1.5]", "MessageIDs: [1, 2]"):
+            with self.subTest(ids=ids):
+                self.upstream.answers["send_file"] = (
+                    lambda args: f"File sent to chat 100 from {args['file_path']}.\n{ids}")
+                self.assert_error(self.job("zip", [1]), "delivery was not confirmed")
+                self.assertTrue(self.run.effects)
+                self.assertEqual(self.run.sent, 0)
+
+    def test_truncated_http_download_schedules_cleanup_and_send_is_unconfirmed(self):
+        class TruncatedResponse:
+            headers = {}
+
+            def read(self):
+                raise IncompleteRead(b"partial")
+
+        @contextmanager
+        def truncated(*args, **kwargs):
+            yield TruncatedResponse()
+
+        client = mcp.Mcp("http://example.test/mcp")
+
+        def incomplete_tool(name):
+            client.sid = "test"
+            return lambda args: client.tool_result(name, args, deadline=time.monotonic() + 10)
+
+        with patch.object(mcp._RequestDeadline, "open", truncated):
+            self.upstream.answers["download_media"] = incomplete_tool("download_media")
+            with patch.object(file_jobs.threading, "Timer") as timer:
+                self.assert_error(self.job("zip", [1]), "Download failed")
+                timer.return_value.start.assert_called_once()
+            self.assertFalse(self.run.effects)
+            self.upstream.answers["download_media"] = self.download
+            self.upstream.answers["send_file"] = incomplete_tool("send_file")
+            self.assert_error(self.job("zip", [1]), "delivery was not confirmed")
+            self.assertTrue(self.run.effects)
+            self.assertEqual(self.run.sent, 0)
+
+    def test_job_start_sweeps_only_old_job_directories(self):
+        stale = self.root / ".agent-media-stale"
+        recent = self.root / ".agent-media-recent"
+        unrelated = self.root / "other-directory"
+        link = self.root / ".agent-media-link"
+        for path in (stale, recent, unrelated):
+            path.mkdir()
+            (path / "attachment").touch()
+        old = time.time() - file_jobs.STALE_JOB_SECONDS - 60
+        link.symlink_to(unrelated, target_is_directory=True)
+        for path in (stale, unrelated, link):
+            os.utime(path, (old, old), follow_symlinks=False)
+        result = self.run.call(file_jobs.TOOL, {"format": "zip", "message_ids": [1]})
+        self.assertFalse(result["isError"], result)
+        self.assertEqual(set(self.root.iterdir()), {recent, unrelated, link})
+        self.assertTrue((link / "attachment").is_file())
+
     def test_download_and_job_timeouts(self):
         def stalled(args):
             self.download(args)
@@ -169,6 +256,14 @@ class FileJobs(unittest.TestCase):
         with patch.object(file_jobs, "JOB_SECONDS", 0):
             self.assert_error(self.job("zip", [1]), "job timed out")
         self.assertFalse(self.run.effects)
+
+    def test_message_check_download_and_send_share_the_job_deadline(self):
+        with patch.object(file_jobs, "JOB_SECONDS", 10):
+            with patch.object(self.upstream, "tool_result", wraps=self.upstream.tool_result) as call:
+                self.assertFalse(self.job("zip", [1])["isError"])
+        self.assertEqual(call.call_count, 3)
+        deadline = call.call_args_list[0].kwargs["deadline"]
+        self.assertEqual([request.kwargs["deadline"] for request in call.call_args_list], [deadline] * 3)
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg required")
     def test_ordered_pdf_and_real_image_conversion(self):
@@ -201,6 +296,38 @@ class FileJobs(unittest.TestCase):
         self.docs[2] = (".m3u8", b"#EXTM3U\n#EXTINF:1,\nhttps://example.test/a.ts\n#EXT-X-ENDLIST\n", None)
         self.assert_error(self.job("mp3", [2]), "conversion failed")
         self.assertEqual(self.run.sent, 1)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg required")
+    def test_mp3_with_empty_audio_is_not_uploaded(self):
+        sample = io.BytesIO()
+        with wave.open(sample, "wb") as f:
+            f.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+        self.docs[1] = (".wav", sample.getvalue(), None)
+        self.assert_error(self.job("mp3", [1]), "conversion failed")
+        self.assertNotIn("send_file", [name for name, _ in self.upstream.calls])
+        self.assertFalse(self.run.effects)
+
+    def test_ffmpeg_child_caps_address_space_and_input_streams(self):
+        self.docs[1] = (".png", png(2, 2, b"\xff\x00\x00"), None)
+        parent_limit = resource.getrlimit(resource.RLIMIT_AS)
+        run_child = subprocess.run
+
+        def check_limits(command, *, preexec_fn, **kwargs):
+            self.assertEqual(command[command.index("-max_alloc") + 1], str(128 * 1024**2))
+            self.assertEqual(command[command.index("-max_streams") + 1], str(file_jobs.FFMPEG_MAX_STREAMS))
+            self.assertLess(command.index("-max_streams"), command.index("-i"))
+            result = run_child([sys.executable, "-c", "import resource; print(*resource.getrlimit(resource.RLIMIT_AS))"],
+                               preexec_fn=preexec_fn, capture_output=True, text=True, check=True, timeout=5)
+            expected = file_jobs.FFMPEG_ADDRESS_SPACE
+            if parent_limit[0] != resource.RLIM_INFINITY:
+                expected = min(expected, parent_limit[0])
+            self.assertEqual(result.stdout.split(), [str(expected)] * 2)
+            Path(command[-1]).write_bytes(b"converted")
+
+        with patch.object(file_jobs.shutil, "which", return_value="/test/ffmpeg"):
+            with patch.object(file_jobs.subprocess, "run", side_effect=check_limits):
+                self.assertFalse(self.job("png", [1])["isError"])
+        self.assertEqual(resource.getrlimit(resource.RLIMIT_AS), parent_limit)
 
     def test_rejects_invalid_image_and_cleans_up_on_conversion_timeout(self):
         with patch.object(file_jobs.shutil, "which", return_value="/test/ffmpeg"):
