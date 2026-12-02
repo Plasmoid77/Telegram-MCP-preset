@@ -24,7 +24,7 @@ OWN_CALLS = {
     "get_folder": {"folder_id"},
     "send_message": {"chat_id", "message"},
     "download_media": {"chat_id", "message_id", "file_path", "include_metadata"},
-    "send_file": {"chat_id", "file_path", "caption", "force_document", "parse_mode"},
+    "send_file": {"chat_id", "file_path", "caption", "force_document", "parse_mode", "topic_id"},
     "forward_message": {"from_chat_id", "message_id", "to_chat_id"},
     "get_me": set(),
 }

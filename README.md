@@ -27,8 +27,9 @@ configuration, local speech recognition, systemd units and the guides.
   scene changes plus a timestamped transcript on one timeline (`view_video`); public web search
   (DuckDuckGo, no key) works in every reply run, and runs the owner started can open web links
   (pages and images; public addresses only, only links already seen in the conversation).
-- **File jobs in the owner's DM.** Bundle Telegram attachments into a ZIP, make a PDF from images,
-  resize or convert an image, or extract MP3 audio. The assistant sends the finished file in the chat.
+- **File jobs in the owner's DM and allowed groups.** Bundle attachments from the current chat into
+  a ZIP, make a PDF from images, resize or convert an image, or extract MP3 audio. The finished file
+  goes back to the same chat and forum topic.
 - **Memory and persona.** The owner can ask the assistant to remember instructions. The default
   persona is the Russian-speaking «Doom bot» in the manner of JARVIS; replace it with your own
   `persona.md`.

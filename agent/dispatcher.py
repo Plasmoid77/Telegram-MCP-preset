@@ -303,6 +303,7 @@ def execute(upstream_url, cfg, kind, cid, new, context, who=None, rule=None):
     a relay run's summary also holds its decision (None when it made none)."""
     owner = kind == "owner"
     scope = "owner" if owner else "relay" if kind == "relay" else "chat"
+    group_requests = {int(m["id"]): m.get("topic") for m in new} if kind == "group" else None
     by_owner = owner or kind != "relay" and bool(new) and all(str(m.get("sender_id")) == cfg.get("OWNER_ID")
                                                          for m in new)
     links = "\n".join(  # what open_url may open: links in people's messages, never in the bot's own
@@ -325,8 +326,9 @@ def execute(upstream_url, cfg, kind, cid, new, context, who=None, rule=None):
         attempt += 1
         try:  # nothing has reached Telegram yet if this fails: the caller may retry the burst
             run = broker.Run(Mcp(upstream_url), cfg, chat=cid, scope=scope, private=kind != "group",
-                             memory=config.MEMORY, files_dir=cfg.get("FILES_DIR") if owner else None,
+                             memory=config.MEMORY, files_dir=cfg.get("FILES_DIR") if owner or kind == "group" else None,
                              links=links, by_owner=by_owner, message_id=new[0]["id"] if kind == "relay" else None,
+                             group_requests=group_requests,
                              relays=config.RELAYS if owner else None, relay_log=config.RELAY_LOG)
         except Exception as e:
             if attempt == 1:

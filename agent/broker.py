@@ -3,8 +3,9 @@
 Every harness (Claude Code, Codex, OpenCode, a custom runner) gets one private URL to this
 broker and nothing else. The broker offers the tools policy.py allows for the run's scope,
 checks every call, splits long results into pages, and adds a few tools of its own:
-read_result, search_web, open_url, notify_owner (chat scope), memory_write / read_file / process_media /
-find_telegram_tool / call_telegram_tool / relay_list / relay_set / relay_remove (owner scope).
+read_result, search_web, open_url, notify_owner (chat scope), process_media (owner DM and groups),
+memory_write / read_file / find_telegram_tool / call_telegram_tool / relay_list / relay_set /
+relay_remove (owner scope).
 
 A third scope, "relay", is a decision about one message of a relay source: the model may only
 look at that message's media and answer with relay_decide; the dispatcher acts on the answer.
@@ -99,6 +100,15 @@ PROCESS_MEDIA = tool(file_jobs.TOOL, "Download media from the given messages in 
                       "max_side": {"type": "integer", "minimum": file_jobs.MIN_SIDE, "maximum": file_jobs.MAX_SIDE,
                                    "description": "Longest side in pixels for jpg/png/webp. Never upscales."}},
                      required=["format", "message_ids"])
+_MEDIA_PROPERTIES = PROCESS_MEDIA["inputSchema"]["properties"]
+_GROUP_MIB = file_jobs.GROUP_MAX_BYTES // 1024**2
+GROUP_PROCESS_MEDIA = tool(
+    file_jobs.TOOL, PROCESS_MEDIA["description"] + " In a group, the result goes to the request's topic "
+    f"or is sent as a reply to the request. Limit: {_GROUP_MIB} MiB total input and {_GROUP_MIB} MiB output.",
+    {**_MEDIA_PROPERTIES, "message_ids": dict(_MEDIA_PROPERTIES["message_ids"], maxItems=file_jobs.GROUP_MAX_FILES),
+     "request_id": {"type": "integer", "minimum": 1, "maximum": file_jobs.MAX_MESSAGE_ID,
+                    "description": "ID of the addressed request. Required when this run has multiple requests."}},
+    required=["format", "message_ids"])
 FIND_TOOL = tool("find_telegram_tool", "Find more Telegram tools and their input schemas by part of a name.",
                  {"query": {"type": "string"}})
 CALL_TOOL = tool("call_telegram_tool", "Call a Telegram tool found with find_telegram_tool.",
@@ -130,8 +140,8 @@ RELAY_SET = tool("relay_set", "Create or change a standing rule: new messages of
                  required=["source", "target"])
 RELAY_REMOVE = tool("relay_remove", "Delete the forwarding rule of a source chat.",
                     {"source": {"type": "string", "description": "@username or numeric chat id"}})
-OWNER_ONLY = ("read_file", "find_telegram_tool", "call_telegram_tool", "memory_write", "relay_list", "relay_set",
-              "relay_remove", file_jobs.TOOL)
+OWNER_WEB_BLOCKED = {"read_file", "find_telegram_tool", "call_telegram_tool", "memory_write", "relay_list",
+                     "relay_set", "relay_remove", file_jobs.TOOL}
 
 
 def text_result(text, error=False):
@@ -160,10 +170,13 @@ class Run:
     """What one agent run may do, and what it did."""
 
     def __init__(self, upstream, cfg, *, chat, scope, private, memory=None, files_dir=None, links="",
-                 by_owner=None, message_id=None, relays=None, relay_log=None):
+                 by_owner=None, message_id=None, group_requests=None, relays=None, relay_log=None):
+        if scope == "owner" and not private:  # account-wide tools are for the owner's DM
+            scope, by_owner = "chat", by_owner is not False
         self.upstream, self.cfg = upstream, cfg
         self.chat, self.scope, self.private = int(chat), scope, private
         self.memory, self.files_dir = memory, files_dir
+        self.group_requests = dict(group_requests or {})  # addressed request id -> forum topic id (if any)
         self.notify = policy.notify_target(cfg)
         self.page_chars = int(cfg.get("PAGE_CHARS") or 30000)
         self.lock = threading.Lock()
@@ -200,10 +213,15 @@ class Run:
         if scope == "owner":
             own += [MEMORY_WRITE, FIND_TOOL, CALL_TOOL] + ([READ_FILE] if files_dir else [])
             own += [RELAY_LIST, RELAY_SET, RELAY_REMOVE] if relays else []
-            if private and by_owner is not False and files_dir and file_jobs.UPSTREAM_TOOLS <= self.upstream_tools.keys():
-                own.append(PROCESS_MEDIA)
         elif self.notify and self.notify != self.chat:
             own.append(NOTIFY_OWNER)
+        if files_dir and file_jobs.UPSTREAM_TOOLS <= self.upstream_tools.keys():
+            if scope == "owner" and by_owner is not False:
+                own.append(PROCESS_MEDIA)
+            elif scope == "chat" and not private:
+                send_schema = self.upstream_tools["send_file"].get("inputSchema") or {}
+                if "topic_id" in (send_schema.get("properties") or {}):
+                    own.append(GROUP_PROCESS_MEDIA)
         self.catalog.update({t["name"]: t for t in own})
         self.see(links)  # the people's messages of the task (never the bot's own)
 
@@ -513,8 +531,26 @@ class Run:
             self.effects = True
 
         try:
-            job = file_jobs.validate(args)
-            message = file_jobs.process(self.upstream, self.files_dir, self.chat, job, on_send)
+            destination = None
+            max_files, max_bytes = file_jobs.MAX_FILES, file_jobs.MAX_BYTES
+            if not self.private and isinstance(args, dict):
+                max_files, max_bytes = file_jobs.GROUP_MAX_FILES, file_jobs.GROUP_MAX_BYTES
+                args = dict(args)
+                if "request_id" in args:
+                    request = args.pop("request_id")
+                    if type(request) is not int or request not in self.group_requests:
+                        raise file_jobs.FileJobError("request_id must identify a request addressed to the bot in this run.")
+                elif len(self.group_requests) > 1:
+                    raise file_jobs.FileJobError("Provide request_id when this run has multiple addressed requests.")
+                else:
+                    request = next(iter(self.group_requests), None)
+                topic = self.group_requests.get(request)
+                # send_file can pass only one reply target. Use the topic root in a forum so
+                # a deleted request cannot redirect an upload to General.
+                destination = topic if topic and topic != 1 else request
+            job = file_jobs.validate(args, max_files=max_files)
+            message = file_jobs.process(self.upstream, self.files_dir, self.chat, job, on_send,
+                                        max_bytes=max_bytes, destination=destination)
         except file_jobs.FileJobError as exc:
             return text_result(str(exc), True)
         except (OSError, ValueError, RuntimeError):
@@ -531,7 +567,7 @@ class Run:
             self.calls += 1
             if name not in self.catalog:
                 return text_result("This tool is not available in this run.", True)
-            if self.scope == "owner" and self.searched and name in OWNER_ONLY:
+            if self.scope == "owner" and self.searched and name in OWNER_WEB_BLOCKED:
                 return text_result("After a web search this run may only work in the current chat.", True)
             if name == "read_result":
                 rid, offset = args.get("result_id"), args.get("offset")
