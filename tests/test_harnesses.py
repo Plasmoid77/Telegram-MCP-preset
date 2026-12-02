@@ -17,11 +17,11 @@ URL = "http://127.0.0.1:5555/mcp/secret"
 CFG = {"MODEL": "m", "MAX_TURNS": "15", "RUN_TIMEOUT": "300", "OWNER_MAX_TURNS": "40", "OWNER_RUN_TIMEOUT": "900"}
 
 
-def build(harness, cfg=None, retry=False):
+def build(harness, cfg=None, retry=False, tools=("send_message",)):
     cfg = dict(CFG, HARNESS=harness, **(cfg or {}))
     with tempfile.TemporaryDirectory() as d:
         env = {}
-        argv, stdin = harnesses.command(cfg, harness, Path(d), URL, ["send_message"], 15,
+        argv, stdin = harnesses.command(cfg, harness, Path(d), URL, list(tools), 15,
                                         "SECRET INSTRUCTIONS", "TASK TEXT", env, retry)
         files = {p.name: p.read_text() for p in Path(d).iterdir() if p.is_file()}
         return argv, stdin, env, files
@@ -55,6 +55,10 @@ class Adapters(unittest.TestCase):
             self.assertIn(feature, argv)
         self.assertIn(f"mcp_servers.telegram.url={json.dumps(URL)}", argv)
         self.assertIn('mcp_servers.telegram.enabled_tools=["send_message"]', argv)
+
+    def test_codex_waits_for_media_jobs_when_available(self):
+        argv, _, _, _ = build("codex", tools=("send_message", "process_media"))
+        self.assertIn("mcp_servers.telegram.tool_timeout_sec=135", argv)
 
     def test_opencode_denies_everything_but_the_broker(self):
         argv, _, env, files = build("opencode", {"MODEL": "opencode-go/qwen3.7-plus"})

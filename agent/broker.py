@@ -3,7 +3,7 @@
 Every harness (Claude Code, Codex, OpenCode, a custom runner) gets one private URL to this
 broker and nothing else. The broker offers the tools policy.py allows for the run's scope,
 checks every call, splits long results into pages, and adds a few tools of its own:
-read_result, search_web, open_url, notify_owner (chat scope), memory_write / read_file /
+read_result, search_web, open_url, notify_owner (chat scope), memory_write / read_file / process_media /
 find_telegram_tool / call_telegram_tool / relay_list / relay_set / relay_remove (owner scope).
 
 A third scope, "relay", is a decision about one message of a relay source: the model may only
@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+import file_jobs
 import policy
 import relays
 import web
@@ -85,6 +86,19 @@ MEMORY_WRITE = tool("memory_write", "Replace your persistent memory (shown in yo
                     "full text.", {"text": {"type": "string", "maxLength": MAX_MEMORY}})
 READ_FILE = tool("read_file", "Read a text file from the Telegram files folder (exports), by pages.",
                  {"path": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}}, required=["path"])
+PROCESS_MEDIA = tool(file_jobs.TOOL, "Download media from the given messages in this chat, build one file, "
+                     "and send it here as a document. zip archives original attachments; pdf puts one image on "
+                     "each page. jpg/png/webp convert or resize one image; mp3 converts one audio or extracts "
+                     "the first audio track of one video. This tool sends the result itself.",
+                     {"format": {"type": "string", "enum": list(file_jobs.OUTPUTS)},
+                      "message_ids": {"type": "array", "description": "Media message IDs in the desired order",
+                                      "minItems": 1, "maxItems": file_jobs.MAX_FILES, "uniqueItems": True,
+                                      "items": {"type": "integer", "minimum": 1,
+                                                "maximum": file_jobs.MAX_MESSAGE_ID}},
+                      "caption": {"type": "string", "maxLength": file_jobs.MAX_CAPTION},
+                      "max_side": {"type": "integer", "minimum": file_jobs.MIN_SIDE, "maximum": file_jobs.MAX_SIDE,
+                                   "description": "Longest side in pixels for jpg/png/webp. Never upscales."}},
+                     required=["format", "message_ids"])
 FIND_TOOL = tool("find_telegram_tool", "Find more Telegram tools and their input schemas by part of a name.",
                  {"query": {"type": "string"}})
 CALL_TOOL = tool("call_telegram_tool", "Call a Telegram tool found with find_telegram_tool.",
@@ -117,7 +131,7 @@ RELAY_SET = tool("relay_set", "Create or change a standing rule: new messages of
 RELAY_REMOVE = tool("relay_remove", "Delete the forwarding rule of a source chat.",
                     {"source": {"type": "string", "description": "@username or numeric chat id"}})
 OWNER_ONLY = ("read_file", "find_telegram_tool", "call_telegram_tool", "memory_write", "relay_list", "relay_set",
-              "relay_remove")
+              "relay_remove", file_jobs.TOOL)
 
 
 def text_result(text, error=False):
@@ -186,6 +200,8 @@ class Run:
         if scope == "owner":
             own += [MEMORY_WRITE, FIND_TOOL, CALL_TOOL] + ([READ_FILE] if files_dir else [])
             own += [RELAY_LIST, RELAY_SET, RELAY_REMOVE] if relays else []
+            if private and by_owner is not False and files_dir and file_jobs.UPSTREAM_TOOLS <= self.upstream_tools.keys():
+                own.append(PROCESS_MEDIA)
         elif self.notify and self.notify != self.chat:
             own.append(NOTIFY_OWNER)
         self.catalog.update({t["name"]: t for t in own})
@@ -492,6 +508,20 @@ class Run:
         return text_result(f"Rule removed: {name if isinstance(source, int) else source}.")
 
     # --- dispatch --------------------------------------------------------------------------
+    def process_media(self, args):
+        def on_send():
+            self.effects = True
+
+        try:
+            job = file_jobs.validate(args)
+            message = file_jobs.process(self.upstream, self.files_dir, self.chat, job, on_send)
+        except file_jobs.FileJobError as exc:
+            return text_result(str(exc), True)
+        except (OSError, ValueError, RuntimeError):
+            return text_result("Could not process media in the configured Telegram files directory.", True)
+        self.sent += 1
+        return text_result(message)
+
     def call(self, name, args):
         if self.closed.is_set():
             return text_result("This run has ended.", True)
@@ -522,6 +552,8 @@ class Run:
                 return self.memory_write(args)
             if name == "read_file":
                 return self.read_file(args)
+            if name == file_jobs.TOOL:
+                return self.process_media(args)
             if name == "find_telegram_tool":
                 return self.find_tool(args)
             if name == "call_telegram_tool":

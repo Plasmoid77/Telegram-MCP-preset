@@ -14,6 +14,8 @@ import tempfile
 from pathlib import Path
 from typing import NamedTuple
 
+import file_jobs
+
 NAMES = ("claude", "codex", "opencode", "command")
 CODEX_DISABLED = ("shell_tool", "unified_exec", "view_image", "apps", "multi_agent", "hooks", "goals", "code_mode")
 OPENCODE_RETRY_HEADER_TIMEOUT_MS = 300_000
@@ -119,6 +121,8 @@ def command(cfg, harness, tmp, url, tools, steps, instructions, task, env, retry
                 "-c", 'mcp_servers.telegram.default_tools_approval_mode="approve"',
                 "-c", f"mcp_servers.telegram.url={json.dumps(url)}",
                 "-c", f"mcp_servers.telegram.enabled_tools={json.dumps(tools)}"]
+        if file_jobs.TOOL in tools:
+            argv += ["-c", f"mcp_servers.telegram.tool_timeout_sec={file_jobs.JOB_SECONDS + 15}"]
         for feature in CODEX_DISABLED:
             argv += ["--disable", feature]
         return argv + ["-"], prompt

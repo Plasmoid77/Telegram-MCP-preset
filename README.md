@@ -7,7 +7,7 @@ and in selected groups, flags important conversations for the owner, and carries
 requests in Telegram: reading and summarising chats, replying, forwarding, managing folders.
 
 The installer fetches [chigwell/telegram-mcp](https://github.com/chigwell/telegram-mcp) from
-upstream at the verified tag `v3.3.39`. This repository supplies the auto-responder, the server
+upstream at the verified tag `v3.3.53`. This repository supplies the auto-responder, the server
 configuration, local speech recognition, systemd units and the guides.
 
 > Use a separate Telegram account for the assistant. The AI acts as that account.
@@ -27,6 +27,8 @@ configuration, local speech recognition, systemd units and the guides.
   scene changes plus a timestamped transcript on one timeline (`view_video`); public web search
   (DuckDuckGo, no key) works in every reply run, and runs the owner started can open web links
   (pages and images; public addresses only, only links already seen in the conversation).
+- **File jobs in the owner's DM.** Bundle Telegram attachments into a ZIP, make a PDF from images,
+  resize or convert an image, or extract MP3 audio. The assistant sends the finished file in the chat.
 - **Memory and persona.** The owner can ask the assistant to remember instructions. The default
   persona is the Russian-speaking «Doom bot» in the manner of JARVIS; replace it with your own
   `persona.md`.
@@ -104,4 +106,4 @@ v1 of this preset was verified live with Claude Code (Arch Linux) and with OpenC
 ## License
 
 [GPL-3.0-or-later](LICENSE). The installer fetches telegram-mcp separately under its
-[Apache-2.0 license](https://github.com/chigwell/telegram-mcp/blob/v3.3.39/LICENSE).
+[Apache-2.0 license](https://github.com/chigwell/telegram-mcp/blob/v3.3.53/LICENSE).
