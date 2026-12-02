@@ -27,7 +27,7 @@ class FakeUpstream:
     def catalog(self):
         return [{"name": n, "description": n, "inputSchema": {"type": "object"}} for n in self.tools]
 
-    def tool_result(self, name, args, timeout=60):
+    def tool_result(self, name, args, timeout=60, *, deadline=None):
         self.calls.append((name, args))
         answer = self.answers.get(name, "Message sent successfully. message_id=7" if name == "send_message" else "{}")
         if callable(answer):
