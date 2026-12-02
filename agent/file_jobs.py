@@ -17,7 +17,8 @@ UPSTREAM_TOOLS = {"get_message_context", "download_media", "send_file"}
 MAX_FILES = 32
 MAX_BYTES = 100 * 1024**2
 GROUP_MAX_FILES = 16
-GROUP_MAX_BYTES = 50 * 1024**2
+GROUP_MAX_BYTES = 50 * 1024**2  # per request (run), across its jobs
+GROUP_MAX_JOBS = 2
 JOB_SECONDS = 120
 DOWNLOAD_SECONDS = 25
 SEND_SECONDS = 60
@@ -87,6 +88,40 @@ def call_deadline(deadline, cap):
     return min(deadline, time.monotonic() + cap)
 
 
+def message_row(upstream, chat, mid, deadline):
+    """The upstream's own view of one message (sender_id, reply_to, grouped_id, rich_media), or None."""
+    try:
+        reply = upstream.tool_result("get_message_context", {"chat_id": chat, "message_id": mid,
+                                     "context_size": 0}, deadline=call_deadline(deadline, DOWNLOAD_SECONDS))
+        data = json.loads(result_text(reply))
+    except (OSError, ValueError, RuntimeError):
+        return None
+    rows = data.get("results") if isinstance(data, dict) else None
+    for row in rows if isinstance(rows, list) else []:
+        if isinstance(row, dict) and type(row.get("id")) is int and row["id"] == mid:
+            return row
+    return None
+
+
+def declared_size(upstream, chat, mid, deadline):
+    """A document's size as Telegram reports it before any download, or None when unknown."""
+    try:
+        reply = upstream.tool_result("get_media_info", {"chat_id": chat, "message_id": mid},
+                                     deadline=call_deadline(deadline, DOWNLOAD_SECONDS))
+    except (OSError, ValueError, RuntimeError):
+        return None
+    info = result_text(reply)
+    if not info.startswith("MessageMediaDocument("):
+        return None  # photos and the like: small, checked after the download
+    # Telethon's repr: ...document=Document(id=.., file_reference=b'..', date=datetime.datetime(..),
+    # mime_type='video/mp4', size=11207018, dc_id=.. - the size right after mime_type is the file's.
+    match = re.search(r"\bdocument=Document\(.*?\bmime_type=(?:'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"), size=(\d+)",
+                      info, re.S)
+    if not match:
+        raise FileJobError(f"Could not check the size of the document in message {mid}.")
+    return int(match.group(1))
+
+
 def check_attachments(upstream, chat, mid, deadline):
     try:
         reply = upstream.tool_result("get_message_context", {"chat_id": chat, "message_id": mid,
@@ -102,7 +137,7 @@ def check_attachments(upstream, chat, mid, deadline):
                 if isinstance(media, list):
                     if len(media) > 1:
                         raise FileJobError(f"Message {mid} is a rich post with multiple embedded attachments.")
-                    return
+                    return row
     raise FileJobError(f"Could not verify attachments for message {mid}.")
 
 
@@ -290,7 +325,11 @@ def sweep_stale_jobs(root):
             shutil.rmtree(path, ignore_errors=True)
 
 
-def process(upstream, root, chat, job, on_send, *, max_bytes, destination=None):
+def process(upstream, root, chat, job, on_send, *, max_bytes, destination=None, allow=None, input_budget=None,
+            usage=None):
+    """allow(row): may this message be used (group requests by non-owners); input_budget: bytes left
+    for this run's jobs (groups), checked before each download when the size is declared; usage["bytes"]
+    grows with every downloaded byte, also when the job fails later."""
     fmt, ids, caption, side = job
     ffmpeg = shutil.which("ffmpeg") if fmt != "zip" else None
     if fmt != "zip" and not ffmpeg:
@@ -301,12 +340,22 @@ def process(upstream, root, chat, job, on_send, *, max_bytes, destination=None):
     with TemporaryDirectory(prefix=JOB_PREFIX, dir=root) as tmp:
         directory = Path(tmp)
         inputs, total = [], 0
+        limit = max_bytes if input_budget is None else min(max_bytes, input_budget)
         for index, mid in enumerate(ids, 1):
-            check_attachments(upstream, chat, mid, deadline)
+            row = check_attachments(upstream, chat, mid, deadline)
+            if allow is not None and not allow(row):
+                raise FileJobError(f"Message {mid} is not part of this request: in a group only the request's own "
+                                   "attachments, the message it replies to, their albums and the requester's own "
+                                   "messages can be used.")
+            declared = declared_size(upstream, chat, mid, deadline) if input_budget is not None else None
+            if declared is not None and total + declared > limit:
+                raise FileJobError(f"Attachments exceed the {limit // 1024**2} MiB total input limit.")
             path, size, original = download(upstream, chat, mid, directory / f"input-{index:02d}", deadline)
             total += size
-            if total > max_bytes:
-                raise FileJobError(f"Attachments exceed the {max_bytes // 1024**2} MiB total input limit.")
+            if usage is not None:
+                usage["bytes"] = usage.get("bytes", 0) + size
+            if total > limit:
+                raise FileJobError(f"Attachments exceed the {limit // 1024**2} MiB total input limit.")
             inputs.append((path, archive_name(index, path, original)))
 
         output = directory / OUTPUTS[fmt]

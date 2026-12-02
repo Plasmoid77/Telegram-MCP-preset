@@ -15,6 +15,7 @@ import json
 import os
 import secrets
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -177,6 +178,8 @@ class Run:
         self.chat, self.scope, self.private = int(chat), scope, private
         self.memory, self.files_dir = memory, files_dir
         self.group_requests = dict(group_requests or {})  # addressed request id -> forum topic id (if any)
+        self.group_usage, self.group_jobs = {"bytes": 0}, set()  # media jobs of this run in a group
+        self.group_allowed = False  # computed once per run: None = any message, else a predicate
         self.notify = policy.notify_target(cfg)
         self.page_chars = int(cfg.get("PAGE_CHARS") or 30000)
         self.lock = threading.Lock()
@@ -526,6 +529,40 @@ class Run:
         return text_result(f"Rule removed: {name if isinstance(source, int) else source}.")
 
     # --- dispatch --------------------------------------------------------------------------
+    def group_allow(self):
+        """Which messages this group run may use, from the upstream's own data (never the model's).
+        Every addressed request of the run counts, whichever request_id the model names: a run where
+        all requests are the owner's may use any message of the group; otherwise a message must be
+        allowed for each non-owner request - the request itself, the message it replies to, the
+        albums of those two, or (for a user sender) the requester's own messages."""
+        if self.group_allowed is not False:
+            return self.group_allowed
+        deadline = time.monotonic() + file_jobs.DOWNLOAD_SECONDS * 2
+        rules = []
+        for request in self.group_requests:
+            row = file_jobs.message_row(self.upstream, self.chat, request, deadline)
+            sender = row.get("sender_id") if row else None
+            if type(sender) is not int:
+                raise file_jobs.FileJobError("Could not verify the request in this group.")
+            if str(sender) == str(self.cfg.get("OWNER_ID")):
+                continue
+            ids, albums = {request}, {row.get("grouped_id")}
+            target = row.get("reply_to")
+            if type(target) is int and target != self.group_requests.get(request):  # not the bare topic root
+                ids.add(target)
+                albums.add((file_jobs.message_row(self.upstream, self.chat, target, deadline) or {}).get("grouped_id"))
+            albums.discard(None)
+            # A channel or anonymous-admin sender (negative id, or the group itself) is shared by many
+            # people: then "own messages" would cover theirs too.
+            own = sender if sender > 0 else None
+            rules.append(lambda m, ids=ids, albums=albums, own=own: (
+                m.get("id") in ids or (own is not None and m.get("sender_id") == own)
+                or m.get("grouped_id") in albums))
+        if not self.group_requests:
+            raise file_jobs.FileJobError("Could not verify the request in this group.")
+        self.group_allowed = (lambda m: all(rule(m) for rule in rules)) if rules else None
+        return self.group_allowed
+
     def process_media(self, args):
         def on_send():
             self.effects = True
@@ -549,8 +586,21 @@ class Run:
                 # a deleted request cannot redirect an upload to General.
                 destination = topic if topic and topic != 1 else request
             job = file_jobs.validate(args, max_files=max_files)
+            allow = budget = usage = None
+            if not self.private:
+                key = (request, job[0], tuple(job[1]))
+                if key in self.group_jobs:
+                    raise file_jobs.FileJobError("This job was already run for this request.")
+                if len(self.group_jobs) >= file_jobs.GROUP_MAX_JOBS:
+                    raise file_jobs.FileJobError(f"At most {file_jobs.GROUP_MAX_JOBS} media jobs per request in a group.")
+                budget = file_jobs.GROUP_MAX_BYTES - self.group_usage["bytes"]
+                if budget <= 0:
+                    raise file_jobs.FileJobError("The media budget of this request in the group is used up.")
+                self.group_jobs.add(key)  # reserved before any download: failed jobs count too
+                allow, usage = self.group_allow(), self.group_usage
             message = file_jobs.process(self.upstream, self.files_dir, self.chat, job, on_send,
-                                        max_bytes=max_bytes, destination=destination)
+                                        max_bytes=max_bytes, destination=destination, allow=allow,
+                                        input_budget=budget, usage=usage)
         except file_jobs.FileJobError as exc:
             return text_result(str(exc), True)
         except (OSError, ValueError, RuntimeError):
